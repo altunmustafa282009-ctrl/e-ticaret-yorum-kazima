@@ -1,65 +1,108 @@
+from selenium.common.exceptions import TimeoutException, ElementClickInterceptedException
+import re
+import shutil
+import time
+from urllib.robotparser import RobotFileParser
+
+import pandas as pd
+import requests
 from selenium import webdriver
 from selenium.webdriver.common.by import By
-from bs4 import BeautifulSoup
-from pathlib import Path
-from html import escape
-import time
-import re
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.support.ui import WebDriverWait, Select
 
-URL = 'https://www.trendyol.com/guess/kulak-ustu-bluetooth-kulaklik-guess-lisansli-pu-deri-ayarlanabilir-tasarim-kahverengi-p-775774824/yorumlar'
+URL = "https://www.thomann.co.uk/sennheiser_hd_25_reviews.htm"
+KART = ".js-review[data-rating-id]"
 
-def puan_bul(kart):
-    for eleman in kart.select('[aria-label], [title]'):
-        deger = eleman.get('aria-label') or eleman.get('title') or ''
-        eslesme = re.search(r'([1-5])\s*(?:yıldız|stars?|/\s*5)', deger, re.I)
-        if eslesme:
-            return int(eslesme.group(1))
-    yildizlar = kart.select('.full, .star-w, .filled-star')
-    if 1 <= len(yildizlar) <= 5:
-        return len(yildizlar)
-    return None
+# Site açıkça otomatik erişimi yasaklıyorsa devam etme.
+try:
+    robots = requests.get("https://www.thomann.co.uk/robots.txt", timeout=8)
+    if robots.status_code == 200:
+        rp = RobotFileParser()
+        rp.parse(robots.text.splitlines())
+        if not rp.can_fetch("*", URL):
+            raise SystemExit("robots.txt bu sayfaya otomatik erişimi yasaklıyor.")
+    elif robots.status_code != 404:
+        print("Uyarı: robots.txt doğrulanamadı; site izinlerini kontrol edin.")
+except requests.RequestException:
+    print("Uyarı: robots.txt doğrulanamadı; site izinlerini kontrol edin.")
 
-def yorumlari_al(html):
-    soup = BeautifulSoup(html, 'html.parser')
-    sonuc = []
-    for kart in soup.select('.rnr-com-w, .review-card, [data-testid="review-card"]'):
-        metin = kart.select_one('.rnr-com-tx, .review-comment, .review-text, [data-testid="review-comment"]')
-        puan = puan_bul(kart)
-        if metin and puan is not None and metin.get_text(strip=True):
-            sonuc.append((metin.get_text(' ', strip=True), puan))
-    return sonuc
+options = Options()
+options.add_argument("--headless=new")
+options.add_argument("--window-size=1920,1080")
+options.add_argument("--no-sandbox")
+options.add_argument("--disable-dev-shm-usage")
+chrome = shutil.which("google-chrome") or shutil.which("chromium")
+if chrome:
+    options.binary_location = chrome
 
-def kaydet(yorumlar):
-    satirlar = ''.join(f'<tr><td>{i}</td><td>{escape(metin)}</td><td>{puan}/5</td></tr>' for i,(metin,puan) in enumerate(yorumlar,1))
-    Path('yorumlar.html').write_text(f'''<!doctype html><html lang="tr"><meta charset="utf-8"><title>Ürün yorumları</title><style>body{{font:16px Arial;background:#f5f5f5;margin:40px}}table{{border-collapse:collapse;background:white;width:100%}}td,th{{padding:12px;border:1px solid #ddd;text-align:left}}th{{background:#b94b00;color:white}}</style><h1>Ürün yorumları</h1><p>Toplanan yorum: {len(yorumlar)}</p><table><tr><th>No</th><th>Yorum</th><th>Puan</th></tr>{satirlar}</table></html>''', encoding='utf-8')
+driver = webdriver.Chrome(options=options)
+driver.set_page_load_timeout(40)
+wait = WebDriverWait(driver, 30)
+yorumlar = []
+gorulen = set()
 
-def main():
-    driver = webdriver.Chrome()
-    yorumlar = []
-    try:
-        driver.get(URL)
-        time.sleep(4)
-        for _ in range(12):
-            for yorum in yorumlari_al(driver.page_source):
-                if yorum not in yorumlar:
-                    yorumlar.append(yorum)
-            if len(yorumlar) >= 20:
+def kartlar():
+    return driver.find_elements(By.CSS_SELECTOR, KART)
+
+def kimlikler():
+    return driver.execute_script("return Array.from(document.querySelectorAll(arguments[0]), e => e.dataset.ratingId)", KART)
+
+def kaydir(eleman):
+    driver.execute_script("arguments[0].scrollIntoView({block:'center'});", eleman)
+
+try:
+    driver.get(URL)
+    for buton in driver.find_elements(By.XPATH, "//button[normalize-space()='Reject cookies']"):
+        if buton.is_displayed():
+            buton.click()
+            break
+
+    wait.until(lambda d: len(kartlar()) > 0)
+    for sayfa in (1, 2):
+        for kart in kartlar():
+            kaydir(kart)
+            kimlik = kart.get_attribute("data-rating-id")
+            if kimlik in gorulen:
+                continue
+
+            metin = kart.find_element(By.CSS_SELECTOR, ".js-text-original")
+            tam_metin = metin.find_elements(By.CSS_SELECTOR, ".fx-text-collapsible__fallback")
+            yazi = (tam_metin[0] if tam_metin else metin).get_attribute("textContent")
+            yazi = " ".join(yazi.split())
+            stil = kart.find_element(By.CSS_SELECTOR, ".review-intro .fx-rating-stars__filler").get_attribute("style")
+            eslesme = re.search(r"width:\s*([\d.]+)%", stil)
+            if not yazi or not eslesme:
+                raise RuntimeError("Yorum veya puan okunamadı.")
+
+            puan = float(eslesme.group(1)) / 20
+            yorumlar.append({"Sıra": len(yorumlar) + 1, "Puan": f"{puan:g}/5", "Yorum": yazi})
+            gorulen.add(kimlik)
+            if len(yorumlar) == 20:
                 break
-            driver.execute_script('window.scrollTo(0, document.body.scrollHeight)')
-            time.sleep(2)
-            for buton in driver.find_elements(By.XPATH, '//button[contains(., "Daha Fazla") or contains(., "Sonraki Sayfa")]'):
-                if buton.is_displayed() and buton.is_enabled():
-                    buton.click()
-                    time.sleep(2)
-                    break
-        yorumlar = yorumlar[:20]
-        for i, (metin, puan) in enumerate(yorumlar, 1):
-            print(f'{i}. {puan}/5 | {metin}')
-        kaydet(yorumlar)
-        if len(yorumlar) < 20:
-            print('20 yorum alınamadı. Sayfa yapısını ve erişim koşullarını kontrol edin.')
-    finally:
-        driver.quit()
 
-if __name__ == '__main__':
-    main()
+        if sayfa == 1 and len(yorumlar) < 20:
+            onceki = kimlikler()
+            sonraki = wait.until(lambda d: d.find_element(
+                By.CSS_SELECTOR, ".fx-pagination__show-more-button button"))
+            kaydir(sonraki)
+            time.sleep(1)
+            for buton in driver.find_elements(By.XPATH, "//button[normalize-space()='Reject cookies']"):
+                if buton.is_displayed():
+                    buton.click()
+                    break
+            kaydir(sonraki)
+            sonraki.click()
+            wait.until(lambda d: len(kimlikler()) >= 10 and kimlikler() != onceki)
+
+except (TimeoutException, ElementClickInterceptedException):
+    print("Sonraki yorumlar yüklenemedi.")
+finally:
+    print("Toplanan yorum sayısı:", len(yorumlar), flush=True)
+    print("Sayfadaki yorum sayısı:", len(kartlar()), flush=True)
+    driver.quit()
+
+print(pd.DataFrame(yorumlar, columns=["Sıra", "Puan", "Yorum"]).to_string(index=False))
+print(f"Toplam: {len(yorumlar)} / 20 yorum")
+if len(yorumlar) != 20:
+    print("Mevcut yorumlar listelendi.")
